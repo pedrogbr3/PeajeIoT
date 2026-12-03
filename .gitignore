@@ -1,0 +1,20 @@
+# Archivos generados por Gradle y Android Studio
+*.iml
+.gradle/
+/local.properties
+/.idea/
+.DS_Store
+/build/
+/app/build/
+/captures/
+.externalNativeBuild/
+.cxx/
+.kotlin/
+
+# Llaves de firma: nunca se suben al repositorio
+*.jks
+*.keystore
+keystore.properties
+
+# Por si se copia el firmware aqui: la clave real del peaje no se sube
+secreto.h

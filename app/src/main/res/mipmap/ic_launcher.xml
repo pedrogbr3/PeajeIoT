@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Icono para Android 7.x (antes de los iconos adaptativos de Android 8) -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@color/fondo_icono" />
+    <item android:drawable="@drawable/ic_launcher_foreground" />
+</layer-list>

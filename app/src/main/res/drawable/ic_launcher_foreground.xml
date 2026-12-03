@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Icono: poste y barrera de peaje con franjas rojas y blancas -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Poste -->
+    <path android:fillColor="#FFFFFF" android:pathData="M34,40h10v34h-10z" />
+    <path android:fillColor="#FFC107" android:pathData="M31,72h16v6h-16z" />
+    <!-- Barrera -->
+    <path android:fillColor="#FFFFFF" android:pathData="M44,44h36v8h-36z" />
+    <path android:fillColor="#E53935" android:pathData="M50,44h7v8h-7z" />
+    <path android:fillColor="#E53935" android:pathData="M64,44h7v8h-7z" />
+    <!-- Luz verde -->
+    <path android:fillColor="#4CAF50" android:pathData="M39,36m-4,0a4,4 0,1 1,8 0a4,4 0,1 1,-8 0" />
+</vector>
