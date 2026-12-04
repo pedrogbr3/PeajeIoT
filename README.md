@@ -3,7 +3,7 @@
 App Android para controlar y monitorear un peaje con Arduino UNO a través de Bluetooth (módulo HC-05).
 Evaluación Sumativa 3 — Aplicaciones Móviles para IoT (TI3V42), INACAP.
 
-Autor: Pedro Barrientos
+Autores: Samuel Chodiman y Pedro Barrientos
 
 ## Qué hace
 

@@ -3,7 +3,7 @@
 // ============================================================
 //
 // EVA3 - TI3V42 Aplicaciones Moviles para IoT (INACAP)
-// Pedro Barrientos
+// Samuel Chodiman y Pedro Barrientos
 //
 // Parte del firmware de EVA1 (Peaje.ino) y conserva TODO su
 // funcionamiento fisico. Lo nuevo es el canal Bluetooth seguro
