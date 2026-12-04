@@ -126,6 +126,7 @@ const int PIN_BT_TX    = A3;   // va al RXD del HC-05 (con divisor)
 // Codigos de las tarjetas que pueden pasar (se ven en el Monitor Serie)
 const String TARJETAS_AUTORIZADAS[] = {
   "39 EF 3D 02",   // tarjeta registrada en clase
+  "56 EC B3 F8",   // tarjeta de Pedro
 };
 const int CANTIDAD_TARJETAS = sizeof(TARJETAS_AUTORIZADAS) / sizeof(TARJETAS_AUTORIZADAS[0]);
 
@@ -263,6 +264,9 @@ void setup() {
   bluetooth.begin(9600);
   SPI.begin();
   lectorNFC.PCD_Init();
+  // Diagnostico: 0x91 o 0x92 = lector OK; 0x00 o 0xFF = lector no conectado
+  Serial.print(F("Lector NFC version: 0x"));
+  Serial.println(lectorNFC.PCD_ReadRegister(MFRC522::VersionReg), HEX);
   pantalla.init();
   pantalla.backlight();
   barrera.attach(PIN_SERVO);
@@ -505,6 +509,8 @@ int valorHex(char c) {
 
 // Revisa una linea "CUERPO*CS" que llego por Bluetooth
 void procesarLineaBluetooth(Linea &linea) {
+  Serial.print(F("BT< "));          // muestra lo que llego, para depurar
+  Serial.println(linea.texto);
   if (linea.muyLarga) {
     enviarApp("ERROR:LARGO");
     return;

@@ -51,8 +51,17 @@ class ConexionBluetooth(
     @SuppressLint("MissingPermission")
     suspend fun conectar(dispositivo: BluetoothDevice): Boolean = withContext(Dispatchers.IO) {
         cerrar()
+        // Primero el socket seguro (usa el emparejamiento). Algunos HC-05
+        // clones lo rechazan, asi que si falla se prueba el socket inseguro.
+        if (intentar { dispositivo.createRfcommSocketToServiceRecord(UUID_SPP) }) return@withContext true
+        intentar { dispositivo.createInsecureRfcommSocketToServiceRecord(UUID_SPP) }
+    }
+
+    // Crea el socket con la funcion recibida y trata de conectarlo
+    @SuppressLint("MissingPermission")
+    private suspend fun intentar(crearSocket: () -> BluetoothSocket): Boolean = withContext(Dispatchers.IO) {
         val nuevo = try {
-            dispositivo.createRfcommSocketToServiceRecord(UUID_SPP)
+            crearSocket()
         } catch (e: Exception) {          // IOException o SecurityException (sin permiso)
             return@withContext false
         }
