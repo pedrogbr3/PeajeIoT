@@ -3,6 +3,7 @@
 // ============================================================
 //
 // EVA3 - TI3V42 Aplicaciones Moviles para IoT (INACAP)
+// EVA4 - correcciones: HMAC-SHA256, bloqueo definitivo en EEPROM y estabilidad
 // Samuel Chodiman y Pedro Barrientos
 //
 // Parte del firmware de EVA1 (Peaje.ino) y conserva TODO su
@@ -25,12 +26,15 @@
 //   CS = XOR de todos los bytes del CUERPO, en 2 digitos hex
 //   (igual que las tramas NMEA de un GPS). Ej: PING*10
 //   Si el checksum no coincide se responde ERROR:CHECKSUM.
+//   (El checksum solo detecta ruido; la seguridad la da el HMAC.)
 //
 // Autenticacion por reto-respuesta (la clave NO viaja por el aire):
-//   App -> HOLA              Peaje -> RETO:<numero al azar>
-//   App -> AUTH:<hash>       Peaje -> AUTH:OK / AUTH:ERROR / AUTH:BLOQUEADO
-//   hash = djb2( numero + clave ) en 8 digitos hex
-//   3 errores seguidos -> no acepta HOLA durante 30 s.
+//   App -> HOLA              Peaje -> RETO:<8 digitos hex al azar>
+//   App -> AUTH:<h>          Peaje -> AUTH:OK / AUTH:ERROR / AUTH:BLOQUEADO
+//   h = primeros 32 digitos hex (128 bits) de HMAC-SHA256(clave, reto)
+//   3 errores seguidos -> BLOQUEO DEFINITIVO del control por app:
+//   queda guardado en la EEPROM (sobrevive a cortes de luz) y solo se
+//   quita con DESBLOQUEAR_APP por el Monitor Serie (cable USB).
 //   Si en 20 s no llega ningun mensaje valido se cierra la sesion.
 //
 // Comandos (lista blanca, todos piden sesion menos HOLA y AUTH):
@@ -44,11 +48,20 @@
 // en un buffer de los ultimos 10:
 //   EVENTO:<id>,<seg>,<TIPO>[,<uid>]
 //   TIPO: ACCESO_OK, DENEGADO, LLAMANDO, ABIERTA, CERRADA, MANUAL,
-//         BLOQUEADO, DESBLOQUEADO
+//         BLOQUEADO, DESBLOQUEADO, APP_BLOQUEADA, APP_DESBLOQUEADA
 //
 // MONITOR SERIE (USB, 9600, "Newline"): acepta los comandos SIN checksum
 // y sin sesion (quien tiene el cable tiene acceso fisico). Ademas:
 //   TARJETA:XX XX XX XX -> simula que se acerco esa tarjeta
+//   DESBLOQUEAR_APP     -> quita el bloqueo del control por app
+//                          (solo por USB, nunca por Bluetooth)
+//
+// ESTABILIDAD (EVA4, el peaje "se dormia"):
+//   - La barrera baja sola a los 20 s aunque el sensor siga viendo algo
+//     (salvo con FIJA).
+//   - Cada 30 s en espera se revisa que el lector NFC responda; si no,
+//     se reinicia (PCD_Init) y se avisa por el Monitor Serie.
+//   - No se usa String: todo es arreglos de char (sin fragmentar la RAM).
 //
 // ============================================================
 // CONEXIONES DEL CIRCUITO (sin cambios desde EVA1)
@@ -97,6 +110,8 @@
 #include <LiquidCrystal_I2C.h>
 #include <SoftwareSerial.h>
 #include <Servo.h>
+#include <EEPROM.h>       // memoria que no se borra al cortar la luz
+#include <SHA256.h>       // libreria Crypto (rweather): SHA-256 y HMAC
 #include "secreto.h"      // aqui esta CLAVE_PEAJE (no se sube a GitHub)
 
 
@@ -123,26 +138,42 @@ const int PIN_BT_TX    = A3;   // va al RXD del HC-05 (con divisor)
 // CONFIGURACION
 // ============================================================
 
-// Codigos de las tarjetas que pueden pasar (se ven en el Monitor Serie)
-const String TARJETAS_AUTORIZADAS[] = {
+// Codigos de las tarjetas que pueden pasar (se ven en el Monitor Serie).
+// EVA4: antes era un arreglo de String (vivia en la RAM). Ahora es un arreglo
+// de char guardado en PROGMEM (memoria flash), asi no ocupa RAM.
+// Cada codigo tiene 11 letras ("39 EF 3D 02") + el fin de texto = 12.
+const char TARJETAS_AUTORIZADAS[][12] PROGMEM = {
   "39 EF 3D 02",   // tarjeta registrada en clase
   "56 EC B3 F8",   // tarjeta de Pedro
 };
 const int CANTIDAD_TARJETAS = sizeof(TARJETAS_AUTORIZADAS) / sizeof(TARJETAS_AUTORIZADAS[0]);
+
+// Largo maximo del texto de una tarjeta: el RC522 lee UID de hasta 10 bytes
+// -> 10 x "XX" + 9 espacios + fin de texto = 30
+const int LARGO_TARJETA = 30;
 
 const int DISTANCIA_AUTO = 10;          // cm: mas cerca que esto = el auto esta pasando
 const int ANGULO_ABAJO   = 0;           // grados del servo con la barrera cerrada
 const int ANGULO_ARRIBA  = 90;          // grados del servo con la barrera abierta
 
 const unsigned long ESPERA_CIERRE   = 1000;   // ms despues de que el auto paso
-const unsigned long MAXIMO_ABIERTA  = 20000;  // si nunca pasa un auto, cierra igual
+const unsigned long MAXIMO_ABIERTA  = 20000;  // a los 20 s cierra igual (EVA4: aunque el sensor vea algo)
 const unsigned long MAXIMO_DENEGADO = 30000;  // si nadie hace nada, vuelve al inicio
 
 // Seguridad del canal Bluetooth
 const int LARGO_MAXIMO              = 40;     // caracteres de cuerpo por comando
 const int MAX_INTENTOS_AUTH         = 3;      // errores seguidos antes de bloquear
-const unsigned long TIEMPO_BLOQUEO  = 30000;  // 30 s sin aceptar HOLA
 const unsigned long TIEMPO_SESION   = 20000;  // 20 s sin mensajes = sesion cerrada
+const int LARGO_RESPUESTA           = 32;     // digitos hex del HMAC que se comparan (128 bits)
+
+// EEPROM: en la posicion 0 se guarda si el control por app esta bloqueado.
+// Se usa un valor "raro" (0xB1) y no un simple 1, porque una EEPROM nueva
+// viene llena de 0xFF y asi no se confunde con basura.
+const int DIR_BLOQUEO_APP     = 0;
+const byte VALOR_APP_BLOQUEADA = 0xB1;
+
+// Estabilidad: cada cuanto se revisa que el lector NFC siga respondiendo
+const unsigned long REVISION_LECTOR = 30000;
 
 // Energia: la luz del LCD se apaga si no pasa nada en 60 s
 const unsigned long TIEMPO_LUZ_LCD  = 60000;
@@ -203,12 +234,14 @@ Linea lineaConsola   = {"", 0, false};
 
 // Sesion Bluetooth
 bool autenticado = false;           // la app ya respondio bien el reto
-long retoActual = 0;                // numero enviado en RETO (0 = no hay reto)
+char retoActual[9] = "";            // 8 digitos hex enviados en RETO ("" = no hay reto)
 int intentosFallidos = 0;
-bool authBloqueado = false;
-unsigned long inicioBloqueo = 0;
+bool authBloqueado = false;         // copia en RAM de lo que dice la EEPROM
 unsigned long ultimoMensajeValido = 0;
 bool semillaLista = false;          // randomSeed ya se inicio
+
+// Ultima vez que se reviso el lector NFC
+unsigned long ultimaRevisionLector = 0;
 
 // Luz de fondo del LCD
 bool luzEncendida = true;
@@ -230,6 +263,8 @@ const byte EV_CERRADA      = 4;
 const byte EV_MANUAL       = 5;
 const byte EV_BLOQUEADO    = 6;
 const byte EV_DESBLOQUEADO = 7;
+const byte EV_APP_BLOQUEADA    = 8;   // EVA4: 3 AUTH fallidos
+const byte EV_APP_DESBLOQUEADA = 9;   // EVA4: DESBLOQUEAR_APP por USB
 
 // struct compacta: 2 + 4 + 1 + 4 = 11 bytes por evento
 struct Evento {
@@ -272,6 +307,12 @@ void setup() {
   barrera.attach(PIN_SERVO);
 
   Serial.println(F("=== PEAJE NFC + BLUETOOTH ==="));
+
+  // El bloqueo del control por app sobrevive a los reinicios
+  authBloqueado = (EEPROM.read(DIR_BLOQUEO_APP) == VALOR_APP_BLOQUEADA);
+  if (authBloqueado) {
+    Serial.println(F("Control por app BLOQUEADO. Escriba DESBLOQUEAR_APP para quitarlo"));
+  }
   esperarTarjeta();
 }
 
@@ -297,8 +338,9 @@ void loop() {
   }
 
   if (estado == ESPERANDO_TARJETA) {
-    String tarjeta = leerTarjeta();
-    if (tarjeta != "") procesarTarjeta(tarjeta);
+    char tarjeta[LARGO_TARJETA];
+    if (leerTarjeta(tarjeta)) procesarTarjeta(tarjeta);
+    revisarLector();
   }
   else if (estado == ACCESO_DENEGADO) {
     if (presionado(teclaLlamar)) {
@@ -328,27 +370,28 @@ void loop() {
 // LECTOR NFC
 // ============================================================
 
-// Devuelve el codigo de la tarjeta (ej: "4A 1F 9C 2B") o "" si no hay
-String leerTarjeta() {
-  if (!lectorNFC.PICC_IsNewCardPresent()) return "";
-  if (!lectorNFC.PICC_ReadCardSerial()) return "";
+// Escribe el codigo de la tarjeta en "codigo" (ej: "4A 1F 9C 2B").
+// Devuelve false si no hay tarjeta nueva.
+// EVA4: se arma con sprintf en un arreglo de char en vez de String.
+bool leerTarjeta(char* codigo) {
+  if (!lectorNFC.PICC_IsNewCardPresent()) return false;
+  if (!lectorNFC.PICC_ReadCardSerial()) return false;
 
-  String codigo = "";
-  for (byte i = 0; i < lectorNFC.uid.size; i++) {
-    if (lectorNFC.uid.uidByte[i] < 0x10) codigo += "0";
-    codigo += String(lectorNFC.uid.uidByte[i], HEX);
-    if (i < lectorNFC.uid.size - 1) codigo += " ";
+  codigo[0] = '\0';
+  for (byte i = 0; i < lectorNFC.uid.size && i < 10; i++) {
+    char parte[4];
+    sprintf(parte, (i == 0) ? "%02X" : " %02X", lectorNFC.uid.uidByte[i]);
+    strcat(codigo, parte);
   }
-  codigo.toUpperCase();
   lectorNFC.PICC_HaltA();
 
   Serial.print(F("Tarjeta leida: "));
   Serial.println(codigo);
-  return codigo;
+  return true;
 }
 
 // Decide que hacer con una tarjeta (leida por el lector o escrita en la consola)
-void procesarTarjeta(String tarjeta) {
+void procesarTarjeta(const char* tarjeta) {
   if (bloqueado) {
     // Peaje fuera de servicio: se rechaza igual que una tarjeta no autorizada
     registrarEvento(EV_DENEGADO, tarjeta);
@@ -363,11 +406,29 @@ void procesarTarjeta(String tarjeta) {
   }
 }
 
-bool tarjetaAutorizada(String codigo) {
+// strcmp_P compara un texto de la RAM con uno guardado en PROGMEM
+bool tarjetaAutorizada(const char* codigo) {
   for (int i = 0; i < CANTIDAD_TARJETAS; i++) {
-    if (codigo == TARJETAS_AUTORIZADAS[i]) return true;
+    if (strcmp_P(codigo, TARJETAS_AUTORIZADAS[i]) == 0) return true;
   }
   return false;
+}
+
+// EVA4 - estabilidad: si el RC522 se "cuelga" (por ruido del servo o un
+// corte de tension) deja de leer tarjetas sin avisar. Cada 30 s en espera
+// se lee su registro de version: 0x91 o 0x92 = OK. Si da otra cosa
+// (0x00 o 0xFF = no responde) se reinicia con PCD_Init().
+void revisarLector() {
+  if (millis() - ultimaRevisionLector < REVISION_LECTOR) return;
+  ultimaRevisionLector = millis();
+
+  byte version = lectorNFC.PCD_ReadRegister(MFRC522::VersionReg);
+  if (version != 0x91 && version != 0x92) {
+    Serial.print(F("Lector NFC no responde (0x"));
+    Serial.print(version, HEX);
+    Serial.println(F("): se reinicia"));
+    lectorNFC.PCD_Init();
+  }
 }
 
 
@@ -411,9 +472,11 @@ void revisarPasoDelAuto() {
     cerrarBarrera();
   }
 
-  // Seguridad: si nunca paso un auto, cerrar igual
-  if (!autoVisto && millis() - inicioEstado > MAXIMO_ABIERTA) {
-    Serial.println(F("Nadie paso, se cierra"));
+  // Seguridad: a los 20 s se cierra igual. EVA4: tambien si el sensor
+  // sigue viendo algo (antes solo cerraba si nunca habia visto un auto,
+  // y un objeto frente al sensor dejaba la barrera arriba para siempre).
+  if (estado == BARRERA_ARRIBA && millis() - inicioEstado > MAXIMO_ABIERTA) {
+    Serial.println(F("20 s con la barrera arriba: se cierra"));
     cerrarBarrera();
   }
 }
@@ -512,27 +575,27 @@ void procesarLineaBluetooth(Linea &linea) {
   Serial.print(F("BT< "));          // muestra lo que llego, para depurar
   Serial.println(linea.texto);
   if (linea.muyLarga) {
-    enviarApp("ERROR:LARGO");
+    enviarApp(F("ERROR:LARGO"));
     return;
   }
 
   // Buscar el ultimo '*': lo que esta antes es el cuerpo
   char* asterisco = strrchr(linea.texto, '*');
   if (asterisco == NULL || strlen(asterisco) != 3) {
-    enviarApp("ERROR:CHECKSUM");    // no trae "*CS" bien formado
+    enviarApp(F("ERROR:CHECKSUM"));    // no trae "*CS" bien formado
     return;
   }
 
   int largoCuerpo = asterisco - linea.texto;
   if (largoCuerpo > LARGO_MAXIMO) {
-    enviarApp("ERROR:LARGO");
+    enviarApp(F("ERROR:LARGO"));
     return;
   }
 
   int alto = valorHex(asterisco[1]);
   int bajo = valorHex(asterisco[2]);
   if (alto < 0 || bajo < 0 || calcularChecksum(linea.texto, largoCuerpo) != alto * 16 + bajo) {
-    enviarApp("ERROR:CHECKSUM");    // byte alterado o perdido por ruido
+    enviarApp(F("ERROR:CHECKSUM"));    // byte alterado o perdido por ruido
     return;
   }
 
@@ -554,8 +617,26 @@ void enviarApp(const char* cuerpo) {
   Serial.println(final);
 }
 
+// EVA4: version para textos fijos escritos con F("...").
+// F() deja el texto en la memoria flash y no en la RAM; aqui se copia a
+// un arreglo local (en la pila) solo mientras se envia.
+void enviarApp(const __FlashStringHelper* cuerpo) {
+  char texto[LARGO_MAXIMO + 1];
+  strncpy_P(texto, (const char*)cuerpo, LARGO_MAXIMO);
+  texto[LARGO_MAXIMO] = '\0';
+  enviarApp(texto);
+}
+
 // Responde por donde llego el comando: a la app (con checksum) o a la consola
 void responder(const char* texto, bool desdeApp) {
+  if (desdeApp) {
+    enviarApp(texto);
+  } else {
+    Serial.println(texto);
+  }
+}
+
+void responder(const __FlashStringHelper* texto, bool desdeApp) {
   if (desdeApp) {
     enviarApp(texto);
   } else {
@@ -568,79 +649,118 @@ void responder(const char* texto, bool desdeApp) {
 // AUTENTICACION RETO-RESPUESTA
 // ============================================================
 
-// Hash djb2 de 32 bits: h = h * 33 + c, partiendo en 5381.
-// El unsigned long del UNO es de 32 bits, asi que el "mod 2^32" es automatico.
-unsigned long djb2(const char* texto) {
-  unsigned long h = 5381;
-  for (int i = 0; texto[i] != '\0'; i++) {
-    h = h * 33 + (byte)texto[i];
+// HMAC-SHA256(clave, reto) con la libreria Crypto. Deja en "salida" los
+// primeros 32 digitos hex (16 bytes = 128 bits) + fin de texto.
+// Cortar el HMAC lo permite el RFC 2104 (minimo 80 bits) y asi la
+// respuesta "AUTH:" + 32 cabe en los 40 caracteres del protocolo.
+// El objeto SHA256 (unos 100 bytes) es una variable LOCAL: vive en la
+// pila solo mientras corre esta funcion y no ocupa RAM global.
+void calcularRespuesta(const char* reto, char* salida) {
+  SHA256 sha;
+  byte hmac[LARGO_RESPUESTA / 2];
+  sha.resetHMAC(CLAVE_PEAJE, strlen(CLAVE_PEAJE));
+  sha.update(reto, strlen(reto));
+  sha.finalizeHMAC(CLAVE_PEAJE, strlen(CLAVE_PEAJE), hmac, sizeof(hmac));
+  for (int i = 0; i < LARGO_RESPUESTA / 2; i++) {
+    sprintf(salida + i * 2, "%02X", hmac[i]);
   }
-  return h;
 }
 
-// App -> HOLA. Se responde con un numero al azar distinto cada vez.
+// Compara dos textos tardando SIEMPRE lo mismo (no se corta en la primera
+// diferencia), asi no se puede adivinar el HMAC midiendo el tiempo.
+bool mismosTextos(const char* a, const char* b) {
+  if (strlen(a) != strlen(b)) return false;
+  byte diferencia = 0;
+  for (int i = 0; a[i] != '\0'; i++) {
+    diferencia = diferencia | (a[i] ^ b[i]);
+  }
+  return diferencia == 0;
+}
+
+// App -> HOLA. Se responde con 8 digitos hex al azar, distintos cada vez.
+// LIMITACION: el UNO no tiene generador de numeros aleatorios criptografico.
+// random() es pseudoaleatorio; se siembra con micros() (el momento exacto
+// en que llega el primer HOLA) y a cada reto se le mezcla micros() otra vez.
+// No hay un pin analogico libre (A0-A5 estan usados) para sumar ruido.
 void enviarReto() {
   if (authBloqueado) {
-    enviarApp("AUTH:BLOQUEADO");
+    enviarApp(F("AUTH:BLOQUEADO"));
     return;
   }
-  // La primera vez se usa el tiempo en microsegundos como semilla:
-  // depende de cuando la persona apreto "conectar", asi no se repite
-  // la misma secuencia de retos en cada encendido.
   if (!semillaLista) {
     randomSeed(micros());
     semillaLista = true;
   }
   autenticado = false;
-  retoActual = random(10000, 100000);    // 10000 a 99999
+  // random() entrega hasta 31 bits: se juntan dos de 16 bits para tener 32
+  unsigned long numero = ((unsigned long)random(0x10000) << 16) | random(0x10000);
+  numero = numero ^ micros();
+  sprintf(retoActual, "%08lX", numero);
   char texto[16];
-  sprintf(texto, "RETO:%ld", retoActual);
+  sprintf(texto, "RETO:%s", retoActual);
   enviarApp(texto);
 }
 
-// App -> AUTH:<hash>. Compara con lo que deberia dar hash(reto + clave).
+// App -> AUTH:<h>. Compara con HMAC-SHA256(clave, reto).
 void autenticar(const char* hashRecibido) {
   if (authBloqueado) {
-    enviarApp("AUTH:BLOQUEADO");
+    enviarApp(F("AUTH:BLOQUEADO"));
     return;
   }
-  if (retoActual == 0) {           // AUTH sin haber pedido HOLA antes
-    enviarApp("AUTH:ERROR");
+  if (retoActual[0] == '\0') {     // AUTH sin haber pedido HOLA antes
+    enviarApp(F("AUTH:ERROR"));
     return;
   }
 
-  char texto[32];
-  sprintf(texto, "%ld%s", retoActual, CLAVE_PEAJE);
-  char esperado[9];
-  sprintf(esperado, "%08lX", djb2(texto));
-  retoActual = 0;                  // cada reto sirve para un solo intento
+  char esperado[LARGO_RESPUESTA + 1];
+  calcularRespuesta(retoActual, esperado);
+  retoActual[0] = '\0';           // cada reto sirve para un solo intento
 
-  if (strcmp(esperado, hashRecibido) == 0) {
+  if (mismosTextos(esperado, hashRecibido)) {
     autenticado = true;
     intentosFallidos = 0;
     ultimoMensajeValido = millis();
     Serial.println(F("App autenticada"));
-    enviarApp("AUTH:OK");
+    enviarApp(F("AUTH:OK"));
   } else {
     intentosFallidos++;
     if (intentosFallidos >= MAX_INTENTOS_AUTH) {
-      authBloqueado = true;
-      inicioBloqueo = millis();
-      intentosFallidos = 0;
-      Serial.println(F("3 claves erroneas: Bluetooth bloqueado 30 s"));
-      enviarApp("AUTH:BLOQUEADO");
+      bloquearApp();
+      enviarApp(F("AUTH:BLOQUEADO"));
     } else {
-      enviarApp("AUTH:ERROR");
+      enviarApp(F("AUTH:ERROR"));
     }
   }
 }
 
-// Se llama en cada vuelta del loop: vence el bloqueo y la sesion
+// EVA4: bloqueo DEFINITIVO. Se guarda en la EEPROM para que un reinicio
+// (o desenchufar el peaje) no lo quite. El peaje sigue funcionando con
+// tarjetas y boton; solo deja de aceptar la app.
+// EEPROM.update solo escribe si el valor cambia (la EEPROM aguanta
+// unas 100.000 escrituras por posicion).
+void bloquearApp() {
+  authBloqueado = true;
+  intentosFallidos = 0;
+  autenticado = false;
+  EEPROM.update(DIR_BLOQUEO_APP, VALOR_APP_BLOQUEADA);
+  Serial.println(F("3 claves erroneas: control por app BLOQUEADO (EEPROM)"));
+  Serial.println(F("Para quitarlo escriba DESBLOQUEAR_APP en el Monitor Serie"));
+  registrarEvento(EV_APP_BLOQUEADA, "");
+  if (estado == ESPERANDO_TARJETA) esperarTarjeta();    // actualiza el LCD
+}
+
+// Solo se llama desde el Monitor Serie (acceso fisico del administrador)
+void desbloquearApp() {
+  authBloqueado = false;
+  intentosFallidos = 0;
+  EEPROM.update(DIR_BLOQUEO_APP, 0);
+  Serial.println(F("Control por app DESBLOQUEADO"));
+  registrarEvento(EV_APP_DESBLOQUEADA, "");
+  if (estado == ESPERANDO_TARJETA) esperarTarjeta();
+}
+
+// Se llama en cada vuelta del loop: vence la sesion
 void revisarSesion() {
-  if (authBloqueado && millis() - inicioBloqueo > TIEMPO_BLOQUEO) {
-    authBloqueado = false;
-    Serial.println(F("Fin del bloqueo de Bluetooth"));
-  }
   if (autenticado && millis() - ultimoMensajeValido > TIEMPO_SESION) {
     autenticado = false;
     Serial.println(F("Sesion cerrada: 20 s sin mensajes"));
@@ -653,13 +773,27 @@ void revisarSesion() {
 // ============================================================
 
 // Lista blanca: true si es uno de los comandos que piden sesion
+// EVA4: strcmp_P + PSTR() comparan contra textos guardados en la flash
 bool comandoConocido(const char* c) {
-  return strcmp(c, "PING") == 0 || strcmp(c, "ESTADO") == 0 ||
-         strcmp(c, "SENSOR") == 0 || strcmp(c, "HISTORIAL") == 0 ||
-         strcmp(c, "ABRIR") == 0 || strcmp(c, "CERRAR") == 0 ||
-         strcmp(c, "FIJA") == 0 || strcmp(c, "BLOQUEAR") == 0 ||
-         strcmp(c, "DESBLOQUEAR") == 0 || strcmp(c, "CHAO") == 0 ||
-         strncmp(c, "MSG:", 4) == 0;
+  return strcmp_P(c, PSTR("PING")) == 0 || strcmp_P(c, PSTR("ESTADO")) == 0 ||
+         strcmp_P(c, PSTR("SENSOR")) == 0 || strcmp_P(c, PSTR("HISTORIAL")) == 0 ||
+         strcmp_P(c, PSTR("ABRIR")) == 0 || strcmp_P(c, PSTR("CERRAR")) == 0 ||
+         strcmp_P(c, PSTR("FIJA")) == 0 || strcmp_P(c, PSTR("BLOQUEAR")) == 0 ||
+         strcmp_P(c, PSTR("DESBLOQUEAR")) == 0 || strcmp_P(c, PSTR("CHAO")) == 0 ||
+         strncmp_P(c, PSTR("MSG:"), 4) == 0;
+}
+
+// TARJETA:xx xx xx xx desde la consola -> "XX XX XX XX"
+// (sin espacios al principio/final y en mayusculas, como lo entrega el lector)
+void limpiarTarjeta(const char* texto, char* destino) {
+  while (*texto == ' ') texto++;
+  int largo = 0;
+  while (texto[largo] != '\0' && largo < LARGO_TARJETA - 1) {
+    destino[largo] = toupper(texto[largo]);
+    largo++;
+  }
+  while (largo > 0 && destino[largo - 1] == ' ') largo--;
+  destino[largo] = '\0';
 }
 
 // desdeApp = true si llego por Bluetooth (ya con el checksum revisado)
@@ -668,85 +802,91 @@ void ejecutarComando(const char* comando, bool desdeApp) {
   Serial.println(comando);
 
   // 1) Comandos que no piden sesion (solo tienen sentido por Bluetooth)
-  if (desdeApp && strcmp(comando, "HOLA") == 0) {
+  if (desdeApp && strcmp_P(comando, PSTR("HOLA")) == 0) {
     enviarReto();
     return;
   }
-  if (desdeApp && strncmp(comando, "AUTH:", 5) == 0) {
+  if (desdeApp && strncmp_P(comando, PSTR("AUTH:"), 5) == 0) {
     autenticar(comando + 5);
     return;
   }
 
   // 2) TARJETA solo se acepta desde el Monitor Serie (para la demo)
-  if (!desdeApp && strncmp(comando, "TARJETA:", 8) == 0) {
-    String tarjeta = String(comando + 8);
-    tarjeta.trim();
-    tarjeta.toUpperCase();
+  if (!desdeApp && strncmp_P(comando, PSTR("TARJETA:"), 8) == 0) {
+    char tarjeta[LARGO_TARJETA];
+    limpiarTarjeta(comando + 8, tarjeta);
     if (estado == ESPERANDO_TARJETA) procesarTarjeta(tarjeta);
+    return;
+  }
+
+  // EVA4: DESBLOQUEAR_APP solo por USB. Si llega por Bluetooth no esta en
+  // la lista blanca y se responde ERROR:COMANDO.
+  if (!desdeApp && strcmp_P(comando, PSTR("DESBLOQUEAR_APP")) == 0) {
+    desbloquearApp();
     return;
   }
 
   // 3) Lista blanca: cualquier otra cosa se rechaza
   if (!comandoConocido(comando)) {
-    responder("ERROR:COMANDO", desdeApp);
+    responder(F("ERROR:COMANDO"), desdeApp);
     return;
   }
 
   // 4) Por Bluetooth, sin sesion no se hace nada
   if (desdeApp && !autenticado) {
-    enviarApp("ERROR:NO_AUTH");
+    enviarApp(F("ERROR:NO_AUTH"));
     return;
   }
 
   // 5) Ejecutar
-  if (strcmp(comando, "PING") == 0) {
-    responder("PONG", desdeApp);
+  if (strcmp_P(comando, PSTR("PING")) == 0) {
+    responder(F("PONG"), desdeApp);
   }
-  else if (strcmp(comando, "ESTADO") == 0) {
+  else if (strcmp_P(comando, PSTR("ESTADO")) == 0) {
     enviarEstado(desdeApp);
   }
-  else if (strcmp(comando, "SENSOR") == 0) {
+  else if (strcmp_P(comando, PSTR("SENSOR")) == 0) {
     char texto[20];
     sprintf(texto, "SENSOR:DIST=%d", medirDistancia());
     responder(texto, desdeApp);
   }
-  else if (strcmp(comando, "HISTORIAL") == 0) {
+  else if (strcmp_P(comando, PSTR("HISTORIAL")) == 0) {
     enviarHistorial(desdeApp);
   }
-  else if (strcmp(comando, "ABRIR") == 0) {
+  else if (strcmp_P(comando, PSTR("ABRIR")) == 0) {
     if (estado != BARRERA_ARRIBA) abrirBarrera();
-    responder("OK:ABRIR", desdeApp);
+    responder(F("OK:ABRIR"), desdeApp);
   }
-  else if (strcmp(comando, "CERRAR") == 0) {
+  else if (strcmp_P(comando, PSTR("CERRAR")) == 0) {
     if (estado == BARRERA_ARRIBA) cerrarBarrera();
     else esperarTarjeta();
-    responder("OK:CERRAR", desdeApp);
+    responder(F("OK:CERRAR"), desdeApp);
   }
-  else if (strcmp(comando, "FIJA") == 0) {
+  else if (strcmp_P(comando, PSTR("FIJA")) == 0) {
     if (estado != BARRERA_ARRIBA) abrirBarrera();
     abiertaFija = true;
-    mostrar("BARRERA ABIERTA", "Paso libre");
-    responder("OK:FIJA", desdeApp);
+    mostrar(F("BARRERA ABIERTA"), F("Paso libre"));
+    responder(F("OK:FIJA"), desdeApp);
   }
-  else if (strcmp(comando, "BLOQUEAR") == 0) {
+  else if (strcmp_P(comando, PSTR("BLOQUEAR")) == 0) {
     bloqueado = true;
     registrarEvento(EV_BLOQUEADO, "");
     if (estado != BARRERA_ARRIBA) esperarTarjeta();
-    responder("OK:BLOQUEAR", desdeApp);
+    responder(F("OK:BLOQUEAR"), desdeApp);
   }
-  else if (strcmp(comando, "DESBLOQUEAR") == 0) {
+  else if (strcmp_P(comando, PSTR("DESBLOQUEAR")) == 0) {
     bloqueado = false;
     registrarEvento(EV_DESBLOQUEADO, "");
     if (estado != BARRERA_ARRIBA) esperarTarjeta();
-    responder("OK:DESBLOQUEAR", desdeApp);
+    responder(F("OK:DESBLOQUEAR"), desdeApp);
   }
-  else if (strncmp(comando, "MSG:", 4) == 0) {
+  else if (strncmp_P(comando, PSTR("MSG:"), 4) == 0) {
     mostrarMensaje(comando + 4);
-    responder("OK:MSG", desdeApp);
+    responder(F("OK:MSG"), desdeApp);
   }
-  else if (strcmp(comando, "CHAO") == 0) {
+  else if (strcmp_P(comando, PSTR("CHAO")) == 0) {
     // Desconexion ordenada: se responde y se cierra la sesion
-    responder("OK:CHAO", desdeApp);
+    responder(F("OK:CHAO"), desdeApp);
     if (desdeApp) {
       autenticado = false;
       Serial.println(F("Sesion cerrada por la app"));
@@ -786,7 +926,7 @@ void mostrarMensaje(const char* texto) {
 
 // Guarda el evento en el buffer circular y lo avisa a la app si hay sesion.
 // tarjeta: "39 EF 3D 02" o "" si el evento no tiene tarjeta.
-void registrarEvento(byte tipo, String tarjeta) {
+void registrarEvento(byte tipo, const char* tarjeta) {
   Evento &e = eventos[siguienteEvento];
   contadorEventos++;
   e.id = contadorEventos;
@@ -794,7 +934,7 @@ void registrarEvento(byte tipo, String tarjeta) {
   e.tipo = tipo;
 
   // Pasar "39 EF 3D 02" a 4 bytes (strtoul lee un numero hex y salta los espacios)
-  const char* p = tarjeta.c_str();
+  const char* p = tarjeta;
   for (int i = 0; i < 4; i++) {
     char* fin;
     e.uid[i] = strtoul(p, &fin, 16);
@@ -835,6 +975,8 @@ const char* nombreEvento(byte tipo) {
     case EV_CERRADA:      return "CERRADA";
     case EV_MANUAL:       return "MANUAL";
     case EV_BLOQUEADO:    return "BLOQUEADO";
+    case EV_APP_BLOQUEADA:    return "APP_BLOQUEADA";
+    case EV_APP_DESBLOQUEADA: return "APP_DESBLOQUEADA";
     default:              return "DESBLOQUEADO";
   }
 }
@@ -848,7 +990,7 @@ void enviarHistorial(bool desdeApp) {
     armarEvento(texto, "LOG:", eventos[(primero + i) % MAX_EVENTOS]);
     responder(texto, desdeApp);
   }
-  responder("LOG:FIN", desdeApp);
+  responder(F("LOG:FIN"), desdeApp);
 }
 
 
@@ -861,9 +1003,12 @@ void esperarTarjeta() {
   inicioEstado = millis();
   luces(HIGH, LOW, LOW);
   if (bloqueado) {
-    mostrar("PEAJE CERRADO", "Fuera servicio");
+    mostrar(F("PEAJE CERRADO"), F("Fuera servicio"));
+  } else if (authBloqueado) {
+    // EVA4: las tarjetas siguen funcionando, pero se avisa del bloqueo
+    mostrar(F("Acerque tarjeta"), F("App BT bloqueada"));
   } else {
-    mostrar("PEAJE", "Acerque tarjeta");
+    mostrar(F("PEAJE"), F("Acerque tarjeta"));
   }
   Serial.println(F("Esperando tarjeta..."));
 }
@@ -874,7 +1019,7 @@ void abrirBarrera() {
   autoVisto = false;
   abiertaFija = false;
   luces(LOW, LOW, HIGH);
-  mostrar("BIENVENIDO", "Puede pasar");
+  mostrar(F("BIENVENIDO"), F("Puede pasar"));
   // Sonido OK: dos tonos que suben
   tone(PIN_BOCINA, 1500, 150);
   delay(170);
@@ -897,7 +1042,7 @@ void accesoDenegado() {
   estado = ACCESO_DENEGADO;
   inicioEstado = millis();
   luces(HIGH, LOW, LOW);
-  mostrar("ACCESO DENEGADO", "A: llamar porter");
+  mostrar(F("ACCESO DENEGADO"), F("A: llamar porter"));
   // Sonido de error: tres tonos graves
   for (int i = 0; i < 3; i++) {
     tone(PIN_BOCINA, 250, 200);
@@ -911,7 +1056,7 @@ void llamarPorteria() {
   inicioEstado = millis();
   ultimoTonoLlamada = 0;
   luces(LOW, HIGH, LOW);
-  mostrar("Llamando a", "porteria...");
+  mostrar(F("Llamando a"), F("porteria..."));
   Serial.println(F("Llamando a porteria. Boton amarillo para abrir"));
   registrarEvento(EV_LLAMANDO, "");
 }
@@ -928,6 +1073,16 @@ void luces(int rojo, int amarillo, int verde) {
 }
 
 void mostrar(const char* linea1, const char* linea2) {
+  encenderLuzPantalla();
+  pantalla.clear();
+  pantalla.setCursor(0, 0);
+  pantalla.print(linea1);
+  pantalla.setCursor(0, 1);
+  pantalla.print(linea2);
+}
+
+// Igual, para textos fijos con F("...") que quedan en la flash
+void mostrar(const __FlashStringHelper* linea1, const __FlashStringHelper* linea2) {
   encenderLuzPantalla();
   pantalla.clear();
   pantalla.setCursor(0, 0);

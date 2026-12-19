@@ -6,10 +6,12 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-// Tests del protocolo. Los valores esperados de checksum y djb2 se
-// obtuvieron compilando con gcc las MISMAS funciones en C de PeajeBT.ino
-// (calcularChecksum y djb2). Si estos tests pasan, la app y el Arduino
-// calculan exactamente lo mismo.
+// Tests del protocolo. Los valores esperados del checksum se obtuvieron
+// compilando con gcc la MISMA funcion en C de PeajeBT.ino (calcularChecksum).
+// EVA4: los del HMAC son los vectores oficiales del RFC 4231 y uno propio
+// que tambien se verifico en el PC con gcc (calcularRespuesta del .ino +
+// libreria Crypto) y con "openssl dgst -sha256 -hmac".
+// Si estos tests pasan, la app y el Arduino calculan exactamente lo mismo.
 class ProtocoloTest {
 
     // ---------------- Checksum XOR ----------------
@@ -50,24 +52,53 @@ class ProtocoloTest {
         assertNull(Protocolo.validarTrama("A".repeat(70) + "*00"))  // mas de 64
     }
 
-    // ---------------- djb2 y reto-respuesta ----------------
+    // ---------------- HMAC-SHA256 y reto-respuesta ----------------
+
+    private fun hex(texto: String): ByteArray =
+        texto.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 
     @Test
-    fun djb2CoincideConElArduino() {
-        assertEquals("00001505", Protocolo.djb2(""))       // 5381 en hex
-        assertEquals("0002B606", Protocolo.djb2("a"))      // 5381 * 33 + 97
-        assertEquals("B84C9834", Protocolo.djb2("Peaje2026"))
-        assertEquals("57F161B3", Protocolo.djb2("12345Peaje2026"))
-        assertEquals("C8CCAC33", Protocolo.djb2("54321Peaje2026"))
-        assertEquals("2E3A7051", Protocolo.djb2("99999Peaje2026"))
-        assertEquals("FCB18BE5", Protocolo.djb2("10000Peaje2026"))
+    fun hmacVectorRfc4231Caso1() {
+        // Clave: 20 bytes 0x0b, mensaje "Hi There"
+        val resultado = Protocolo.hmacSha256(ByteArray(20) { 0x0b }, "Hi There".toByteArray())
+        assertEquals(
+            "B0344C61D8DB38535CA8AFCEAF0BF12B881DC200C9833DA726E9376C2E32CFF7",
+            Protocolo.aHex(resultado)
+        )
     }
 
     @Test
-    fun respuestaRetoJuntaRetoYClave() {
-        assertEquals("57F161B3", Protocolo.respuestaReto("12345", "Peaje2026"))
-        // Otra clave da otra respuesta: sin la clave no se puede responder
-        assertTrue(Protocolo.respuestaReto("12345", "OtraClave") != "57F161B3")
+    fun hmacVectorRfc4231Caso2() {
+        // Clave "Jefe", mensaje "what do ya want for nothing?"
+        val resultado = Protocolo.hmacSha256(hex("4a656665"), "what do ya want for nothing?".toByteArray())
+        assertEquals(
+            "5BDCC146BF60754E6A042426089575C75A003F089D2739839DEC58B964EC3843",
+            Protocolo.aHex(resultado)
+        )
+    }
+
+    @Test
+    fun respuestaRetoCoincideConElArduino() {
+        // Vector propio: el mismo valor dio calcularRespuesta() del .ino en gcc
+        assertEquals("7A96D540EFD11B4B417047A35F16FCCF", Protocolo.respuestaReto("1A2B3C4D", "Peaje2026"))
+    }
+
+    @Test
+    fun respuestaRetoTiene32DigitosYDependeDeLaClave() {
+        val r = Protocolo.respuestaReto("1A2B3C4D", "Peaje2026")
+        assertEquals(32, r.length)
+        assertTrue(("AUTH:" + r).length <= 40)                      // cabe en el protocolo
+        assertTrue(Protocolo.respuestaReto("1A2B3C4D", "OtraClave") != r)   // sin la clave no se puede
+        assertTrue(Protocolo.respuestaReto("1A2B3C4E", "Peaje2026") != r)   // otro reto, otra respuesta
+    }
+
+    @Test
+    fun retoValidoSolo8DigitosHex() {
+        assertTrue(Protocolo.retoValido("1A2B3C4D"))
+        assertTrue(Protocolo.retoValido("00000000"))
+        assertFalse(Protocolo.retoValido("12345"))        // formato antiguo (EVA3)
+        assertFalse(Protocolo.retoValido("1a2b3c4d"))     // el Arduino manda mayusculas
+        assertFalse(Protocolo.retoValido("1A2B3C4G"))
     }
 
     // ---------------- Parseo de mensajes ----------------
@@ -82,6 +113,9 @@ class ProtocoloTest {
     fun parsearEventoSinTarjetaYLog() {
         assertEquals(EventoPeaje(7, 300, "CERRADA", null), Protocolo.parsearEvento("EVENTO:7,300,CERRADA"))
         assertEquals(EventoPeaje(1, 2, "MANUAL", null), Protocolo.parsearEvento("LOG:1,2,MANUAL"))
+        // EVA4: eventos del bloqueo del control por app
+        assertEquals(EventoPeaje(4, 90, "APP_BLOQUEADA", null), Protocolo.parsearEvento("LOG:4,90,APP_BLOQUEADA"))
+        assertEquals(EventoPeaje(5, 95, "APP_DESBLOQUEADA", null), Protocolo.parsearEvento("EVENTO:5,95,APP_DESBLOQUEADA"))
     }
 
     @Test

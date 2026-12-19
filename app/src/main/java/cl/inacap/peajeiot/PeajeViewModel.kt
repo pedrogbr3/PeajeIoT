@@ -269,8 +269,9 @@ class PeajeViewModel(application: Application) : AndroidViewModel(application) {
         return null
     }
 
-    // La clave se junta con el reto en un arreglo de 32 bytes en el Arduino:
-    // por eso maximo 20 caracteres y solo ASCII imprimible.
+    // La clave es la llave del HMAC-SHA256 (en el Arduino esta en secreto.h).
+    // Se mantiene el limite de 20 caracteres ASCII imprimibles de la EVA3
+    // para que se pueda escribir igual en el telefono y en el Arduino.
     private fun validarClavePeaje(clave: String): String? {
         if (clave.length < 4 || clave.length > 20) return "La clave del peaje debe tener de 4 a 20 caracteres"
         if (!clave.all { it.code in 33..126 }) return "La clave del peaje solo puede tener letras, números y símbolos (sin espacios ni tildes)"
@@ -352,8 +353,12 @@ class PeajeViewModel(application: Application) : AndroidViewModel(application) {
             return if (respuestaHola == "AUTH:BLOQUEADO") ResultadoConexion.BLOQUEADO else ResultadoConexion.SIN_RESPUESTA
         }
 
-        // 2) Responder el reto con hash(reto + clave). La clave no se envia.
+        // 2) Responder el reto con HMAC-SHA256(clave, reto). La clave no se envia.
         val reto = respuestaHola.removePrefix("RETO:")
+        if (!Protocolo.retoValido(reto)) {           // EVA4: 8 digitos hex
+            conexion.cerrar()
+            return ResultadoConexion.SIN_RESPUESTA
+        }
         val respuestaAuth = pedir("AUTH:" + Protocolo.respuestaReto(reto, clave), listOf("AUTH:"))
         if (respuestaAuth != "AUTH:OK") {
             conexion.cerrar()
@@ -381,7 +386,7 @@ class PeajeViewModel(application: Application) : AndroidViewModel(application) {
             ResultadoConexion.OK -> "Conectado"
             ResultadoConexion.SIN_RESPUESTA -> "No se pudo conectar (fuera de alcance o apagado)"
             ResultadoConexion.CLAVE_INCORRECTA -> "Clave del peaje incorrecta"
-            ResultadoConexion.BLOQUEADO -> "Peaje bloqueado 30 s por claves erróneas"
+            ResultadoConexion.BLOQUEADO -> "Control por app bloqueado en el peaje (3 claves erróneas). El administrador debe desbloquearlo por USB"
             ResultadoConexion.SIN_CLAVE -> "Falta configurar la clave del peaje (Ajustes)"
         }
     }

@@ -1,5 +1,8 @@
 package cl.inacap.peajeiot.bluetooth
 
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
+
 // ============================================================
 // PROTOCOLO DE COMUNICACION CON EL ARDUINO
 // ============================================================
@@ -31,7 +34,8 @@ object Protocolo {
     // Tipos de evento validos (si llega otro, la linea se ignora)
     val TIPOS_EVENTO = listOf(
         "ACCESO_OK", "DENEGADO", "LLAMANDO", "ABIERTA",
-        "CERRADA", "MANUAL", "BLOQUEADO", "DESBLOQUEADO"
+        "CERRADA", "MANUAL", "BLOQUEADO", "DESBLOQUEADO",
+        "APP_BLOQUEADA", "APP_DESBLOQUEADA"      // EVA4: bloqueo del control por app
     )
 
     // Comandos que solo puede mandar un ADMIN
@@ -71,20 +75,34 @@ object Protocolo {
 
     // ---------------- Autenticacion ----------------
 
-    // djb2 de 32 bits: h = h * 33 + c, partiendo en 5381.
-    // En Kotlin se usa Long y se corta a 32 bits con "and 0xFFFFFFFF"
-    // para imitar el unsigned long del Arduino. Salida: 8 digitos hex.
-    fun djb2(texto: String): String {
-        var h = 5381L
-        for (b in texto.toByteArray(Charsets.US_ASCII)) {
-            h = (h * 33 + (b.toInt() and 0xFF)) and 0xFFFFFFFFL
-        }
-        return "%08X".format(h)
+    // EVA4: HMAC-SHA256 en vez de djb2 (djb2 no es criptografico: con un
+    // par reto/respuesta capturado se podia probar claves muy rapido).
+    // HMAC = hash con clave (RFC 2104). Se usa el de Java, igual al de la
+    // libreria Crypto del Arduino (lo comprueban los tests con el RFC 4231).
+    const val LARGO_RESPUESTA = 32      // digitos hex que se envian (128 bits)
+
+    fun hmacSha256(clave: ByteArray, mensaje: ByteArray): ByteArray {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(clave, "HmacSHA256"))
+        return mac.doFinal(mensaje)
     }
 
-    // Respuesta al reto: hash(numero + clave). La clave nunca se envia.
+    // Bytes -> texto hex en mayusculas (como el "%02X" del Arduino)
+    fun aHex(bytes: ByteArray): String {
+        return bytes.joinToString("") { "%02X".format(it.toInt() and 0xFF) }
+    }
+
+    // Respuesta al reto: primeros 32 digitos hex de HMAC-SHA256(clave, reto).
+    // La clave nunca se envia. Cortar a 128 bits lo permite el RFC 2104
+    // (minimo 80) y asi "AUTH:" + 32 cabe en los 40 caracteres del protocolo.
     fun respuestaReto(reto: String, clave: String): String {
-        return djb2(reto + clave)
+        val hmac = hmacSha256(clave.toByteArray(Charsets.US_ASCII), reto.toByteArray(Charsets.US_ASCII))
+        return aHex(hmac).substring(0, LARGO_RESPUESTA)
+    }
+
+    // El reto del Arduino son 8 digitos hex. Si llega otra cosa no se responde.
+    fun retoValido(reto: String): Boolean {
+        return reto.length == 8 && reto.all { it in '0'..'9' || it in 'A'..'F' }
     }
 
     // ---------------- Lectura de mensajes ----------------
