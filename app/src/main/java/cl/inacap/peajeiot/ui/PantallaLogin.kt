@@ -15,6 +15,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -35,7 +36,8 @@ import cl.inacap.peajeiot.PeajeViewModel
 fun PantallaLogin(
     viewModel: PeajeViewModel,
     alEntrar: () -> Unit,
-    alCrearAdministrador: () -> Unit
+    alCrearAdministrador: () -> Unit,
+    alOlvidarContrasena: () -> Unit
 ) {
     var usuario by remember { mutableStateOf("") }
     var contrasena by remember { mutableStateOf("") }
@@ -101,6 +103,12 @@ fun PantallaLogin(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text("Entrar")
+                    }
+                    // EVA4: recuperacion con el codigo del administrador
+                    if (viewModel.hayUsuarios) {
+                        TextButton(onClick = alOlvidarContrasena, modifier = Modifier.fillMaxWidth()) {
+                            Text("¿Olvidó su contraseña?")
+                        }
                     }
                 }
             }

@@ -78,8 +78,14 @@ object Seguridad {
     // MessageDigest.isEqual tarda lo mismo aunque difieran al principio
     // (asi no se puede adivinar por el tiempo de respuesta).
     fun verificarContrasena(contrasena: String, usuario: Usuario): Boolean {
-        val calculado = calcularHash(contrasena, usuario.sal)
-        return MessageDigest.isEqual(calculado.toByteArray(), usuario.hash.toByteArray())
+        return verificarHash(contrasena, usuario.hash, usuario.sal)
+    }
+
+    // EVA4: lo mismo sirve para el codigo de recuperacion (se guarda igual
+    // que una contrasena: hash PBKDF2 + sal propia)
+    fun verificarHash(texto: String, hashGuardado: String, salBase64: String): Boolean {
+        val calculado = calcularHash(texto, salBase64)
+        return MessageDigest.isEqual(calculado.toByteArray(), hashGuardado.toByteArray())
     }
 
     // ---------------- Clave del peaje (Keystore) ----------------

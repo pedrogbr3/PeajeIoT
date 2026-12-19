@@ -2,6 +2,7 @@ package cl.inacap.peajeiot.datos
 
 import android.content.ContentValues
 import android.content.Context
+import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import cl.inacap.peajeiot.bluetooth.EventoPeaje
@@ -14,12 +15,20 @@ import cl.inacap.peajeiot.bluetooth.EventoPeaje
 //   eventos    -> lo que informo el Arduino (se puede ver sin conexion)
 //   pendientes -> comandos que se apretaron sin conexion (cola offline)
 // Todo queda dentro del telefono: no se necesita internet.
+//
+// EVA4 (version 2 de la BD): la tabla usuarios suma el bloqueo definitivo
+// (intentos_fallidos, bloqueado) y el codigo de recuperacion del
+// administrador (solo su hash PBKDF2 + sal, igual que las contrasenas).
 
 data class Usuario(
     val usuario: String,
     val hash: String,
     val sal: String,
-    val rol: String          // "ADMIN" o "PORTERO"
+    val rol: String,                        // "ADMIN" o "PORTERO"
+    val intentosFallidos: Int = 0,          // errores seguidos de contrasena
+    val bloqueado: Boolean = false,         // bloqueo definitivo (hasta que lo quite el admin)
+    val hashRecuperacion: String? = null,   // null = no tiene codigo (porteros)
+    val salRecuperacion: String? = null
 ) {
     val esAdmin: Boolean
         get() = rol == BaseDatos.ROL_ADMIN
@@ -39,11 +48,16 @@ data class ComandoPendiente(
     val creado: Long         // milisegundos
 )
 
-class BaseDatos(context: Context) : SQLiteOpenHelper(context, "peaje.db", null, 1) {
+class BaseDatos(context: Context) : SQLiteOpenHelper(context, "peaje.db", null, VERSION) {
 
     companion object {
         const val ROL_ADMIN = "ADMIN"
         const val ROL_PORTERO = "PORTERO"
+        const val VERSION = 2     // 1 = EVA3, 2 = EVA4 (bloqueo y recuperacion)
+
+        // Columnas que se leen siempre para armar un Usuario
+        private const val COLUMNAS_USUARIO =
+            "usuario, hash, sal, rol, intentos_fallidos, bloqueado, hash_recuperacion, sal_recuperacion"
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -53,7 +67,11 @@ class BaseDatos(context: Context) : SQLiteOpenHelper(context, "peaje.db", null, 
                 usuario TEXT NOT NULL UNIQUE,
                 hash TEXT NOT NULL,
                 sal TEXT NOT NULL,
-                rol TEXT NOT NULL)"""
+                rol TEXT NOT NULL,
+                intentos_fallidos INTEGER NOT NULL DEFAULT 0,
+                bloqueado INTEGER NOT NULL DEFAULT 0,
+                hash_recuperacion TEXT,
+                sal_recuperacion TEXT)"""
         )
         // UNIQUE evita guardar dos veces el mismo evento
         // (llega en vivo como EVENTO y despues otra vez en el HISTORIAL)
@@ -75,8 +93,17 @@ class BaseDatos(context: Context) : SQLiteOpenHelper(context, "peaje.db", null, 
         )
     }
 
+    // Telefono que ya tenia la app de la EVA3 (version 1): se agregan las
+    // columnas nuevas con ALTER TABLE, sin borrar los usuarios ni los eventos.
+    // El admin antiguo no tiene codigo de recuperacion: se le genera uno la
+    // proxima vez que entre (ver PeajeViewModel.iniciarSesion).
     override fun onUpgrade(db: SQLiteDatabase, versionAntigua: Int, versionNueva: Int) {
-        // Version 1: todavia no hay cambios de estructura
+        if (versionAntigua < 2) {
+            db.execSQL("ALTER TABLE usuarios ADD COLUMN intentos_fallidos INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("ALTER TABLE usuarios ADD COLUMN bloqueado INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("ALTER TABLE usuarios ADD COLUMN hash_recuperacion TEXT")
+            db.execSQL("ALTER TABLE usuarios ADD COLUMN sal_recuperacion TEXT")
+        }
     }
 
     // ---------------- Usuarios ----------------
@@ -101,22 +128,86 @@ class BaseDatos(context: Context) : SQLiteOpenHelper(context, "peaje.db", null, 
     fun buscarUsuario(usuario: String): Usuario? {
         // Se usa "?" (parametro) y no se pega el texto en el SQL: evita inyeccion SQL
         readableDatabase.rawQuery(
-            "SELECT usuario, hash, sal, rol FROM usuarios WHERE usuario = ?",
+            "SELECT $COLUMNAS_USUARIO FROM usuarios WHERE usuario = ?",
             arrayOf(usuario)
         ).use { cursor ->
             if (!cursor.moveToFirst()) return null
-            return Usuario(cursor.getString(0), cursor.getString(1), cursor.getString(2), cursor.getString(3))
+            return leerUsuario(cursor)
         }
     }
 
     fun listarUsuarios(): List<Usuario> {
         val lista = mutableListOf<Usuario>()
-        readableDatabase.rawQuery("SELECT usuario, hash, sal, rol FROM usuarios ORDER BY usuario", null).use { cursor ->
+        readableDatabase.rawQuery("SELECT $COLUMNAS_USUARIO FROM usuarios ORDER BY usuario", null).use { cursor ->
             while (cursor.moveToNext()) {
-                lista.add(Usuario(cursor.getString(0), cursor.getString(1), cursor.getString(2), cursor.getString(3)))
+                lista.add(leerUsuario(cursor))
             }
         }
         return lista
+    }
+
+    // Arma un Usuario con la fila actual (mismo orden que COLUMNAS_USUARIO)
+    private fun leerUsuario(cursor: Cursor): Usuario {
+        return Usuario(
+            usuario = cursor.getString(0),
+            hash = cursor.getString(1),
+            sal = cursor.getString(2),
+            rol = cursor.getString(3),
+            intentosFallidos = cursor.getInt(4),
+            bloqueado = cursor.getInt(5) == 1,
+            hashRecuperacion = if (cursor.isNull(6)) null else cursor.getString(6),
+            salRecuperacion = if (cursor.isNull(7)) null else cursor.getString(7)
+        )
+    }
+
+    // ---------------- Bloqueo definitivo (EVA4) ----------------
+
+    // Suma un intento fallido y devuelve cuantos lleva seguidos
+    fun sumarIntentoFallido(usuario: String): Int {
+        writableDatabase.execSQL(
+            "UPDATE usuarios SET intentos_fallidos = intentos_fallidos + 1 WHERE usuario = ?",
+            arrayOf(usuario)
+        )
+        return buscarUsuario(usuario)?.intentosFallidos ?: 0
+    }
+
+    // Login correcto: los intentos vuelven a 0
+    fun reiniciarIntentos(usuario: String) {
+        val valores = ContentValues()
+        valores.put("intentos_fallidos", 0)
+        writableDatabase.update("usuarios", valores, "usuario = ?", arrayOf(usuario))
+    }
+
+    // Queda guardado en la BD: sobrevive a cerrar la app y a reiniciar el telefono
+    fun bloquearUsuario(usuario: String) {
+        val valores = ContentValues()
+        valores.put("bloqueado", 1)
+        writableDatabase.update("usuarios", valores, "usuario = ?", arrayOf(usuario))
+    }
+
+    fun desbloquearUsuario(usuario: String): Boolean {
+        val valores = ContentValues()
+        valores.put("bloqueado", 0)
+        valores.put("intentos_fallidos", 0)
+        return writableDatabase.update("usuarios", valores, "usuario = ?", arrayOf(usuario)) == 1
+    }
+
+    // Nueva contrasena (hash y sal NUEVOS). Tambien desbloquea la cuenta.
+    fun cambiarContrasena(usuario: String, hash: String, sal: String): Boolean {
+        val valores = ContentValues()
+        valores.put("hash", hash)
+        valores.put("sal", sal)
+        valores.put("bloqueado", 0)
+        valores.put("intentos_fallidos", 0)
+        return writableDatabase.update("usuarios", valores, "usuario = ?", arrayOf(usuario)) == 1
+    }
+
+    // Se guarda solo el hash del codigo de recuperacion, nunca el codigo
+    fun guardarCodigoRecuperacion(usuario: String, hash: String, sal: String) {
+        val valores = ContentValues()
+        valores.put("hash_recuperacion", hash)
+        valores.put("sal_recuperacion", sal)
+        writableDatabase.update("usuarios", valores, "usuario = ?", arrayOf(usuario))
     }
 
     // ---------------- Eventos ----------------

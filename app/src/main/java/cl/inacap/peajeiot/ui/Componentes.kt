@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -22,6 +23,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import cl.inacap.peajeiot.EstadoConexion
@@ -130,14 +132,16 @@ fun textoTipoEvento(tipo: String): String {
         "MANUAL" -> "Apertura manual (botón)"
         "BLOQUEADO" -> "Peaje bloqueado"
         "DESBLOQUEADO" -> "Peaje desbloqueado"
+        "APP_BLOQUEADA" -> "Control por app bloqueado"
+        "APP_DESBLOQUEADA" -> "Control por app desbloqueado"
         else -> tipo
     }
 }
 
 fun colorTipoEvento(tipo: String): Color {
     return when (tipo) {
-        "ACCESO_OK", "ABIERTA", "DESBLOQUEADO" -> VerdeAbierta
-        "DENEGADO", "BLOQUEADO" -> RojoCerrada
+        "ACCESO_OK", "ABIERTA", "DESBLOQUEADO", "APP_DESBLOQUEADA" -> VerdeAbierta
+        "DENEGADO", "BLOQUEADO", "APP_BLOQUEADA" -> RojoCerrada
         "LLAMANDO", "MANUAL" -> AmarilloLlamando
         else -> GrisSinDatos
     }
@@ -202,3 +206,35 @@ fun Separacion() {
 
 // Para alinear filas de botones del mismo ancho
 val espacioBotones = Arrangement.spacedBy(12.dp)
+
+// EVA4: muestra el codigo de recuperacion del administrador UNA sola vez.
+// En la BD queda solo su hash, asi que si se pierde no se puede volver a ver.
+@Composable
+fun DialogoCodigoRecuperacion(codigo: String, alCerrar: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = { },       // no se cierra tocando afuera: hay que leerlo
+        title = { Text("Código de recuperación") },
+        text = {
+            Column {
+                Text("Anótelo y guárdelo en un lugar seguro. Se muestra una sola vez.")
+                Separacion()
+                Text(
+                    codigo,
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Separacion()
+                Text(
+                    "Sirve para desbloquear la cuenta de administrador y cambiar la contraseña " +
+                            "desde \"¿Olvidó su contraseña?\". Al usarlo se genera uno nuevo.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = alCerrar) { Text("Ya lo anoté") }
+        }
+    )
+}

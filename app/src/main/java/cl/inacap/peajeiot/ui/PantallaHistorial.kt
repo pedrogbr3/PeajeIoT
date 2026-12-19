@@ -32,7 +32,7 @@ fun PantallaHistorial(viewModel: PeajeViewModel, alVolver: () -> Unit) {
     val eventos = remember(filtro, viewModel.eventosRecientes.toList()) {
         viewModel.eventosHistorial(filtro)
     }
-    val opciones = listOf("", "ACCESO_OK", "DENEGADO", "MANUAL", "ABIERTA", "CERRADA", "LLAMANDO", "BLOQUEADO", "DESBLOQUEADO")
+    val opciones = listOf("", "ACCESO_OK", "DENEGADO", "MANUAL", "ABIERTA", "CERRADA", "LLAMANDO", "BLOQUEADO", "DESBLOQUEADO", "APP_BLOQUEADA", "APP_DESBLOQUEADA")
 
     Scaffold(topBar = { BarraSuperior("Historial", alVolver = alVolver) }) { relleno ->
         Column(

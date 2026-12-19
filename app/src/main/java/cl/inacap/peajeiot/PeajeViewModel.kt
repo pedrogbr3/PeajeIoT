@@ -16,6 +16,8 @@ import cl.inacap.peajeiot.bluetooth.EventoPeaje
 import cl.inacap.peajeiot.bluetooth.Protocolo
 import cl.inacap.peajeiot.datos.BaseDatos
 import cl.inacap.peajeiot.datos.EventoGuardado
+import cl.inacap.peajeiot.datos.ReglasCuenta
+import cl.inacap.peajeiot.datos.ResultadoLogin
 import cl.inacap.peajeiot.datos.Seguridad
 import cl.inacap.peajeiot.datos.Usuario
 import kotlinx.coroutines.CompletableDeferred
@@ -58,6 +60,10 @@ class PeajeViewModel(application: Application) : AndroidViewModel(application) {
         private set
     var mensajeLogin by mutableStateOf("")
         private set
+    // Codigo de recuperacion recien generado. La interfaz lo muestra UNA vez
+    // en un dialogo y despues llama a codigoVisto() para borrarlo.
+    var codigoParaMostrar by mutableStateOf<String?>(null)
+        private set
 
     var bluetoothActivo by mutableStateOf(false)
         private set
@@ -88,8 +94,10 @@ class PeajeViewModel(application: Application) : AndroidViewModel(application) {
 
     // ---------------- Variables internas ----------------
 
-    private var intentosLogin = 0
-    private var bloqueoLoginHasta = 0L
+    // Intentos con nombres que NO existen: se cuentan solo en memoria para
+    // responder igual que con un usuario real (asi no se descubre que
+    // usuarios existen probando nombres).
+    private val intentosDesconocidos = mutableMapOf<String, Int>()
 
     private var direccionActual: String? = null    // HC-05 elegido
     private var ultimaRespuesta = 0L               // hora del ultimo mensaje valido
@@ -113,35 +121,110 @@ class PeajeViewModel(application: Application) : AndroidViewModel(application) {
     // LOGIN Y USUARIOS
     // ============================================================
 
+    // EVA4: bloqueo DEFINITIVO. 3 contrasenas malas seguidas -> la cuenta
+    // queda bloqueada en la BD hasta que el admin la desbloquee (Ajustes)
+    // o, si es admin, use su codigo de recuperacion.
     fun iniciarSesion(usuario: String, contrasena: String): Boolean {
-        val ahora = System.currentTimeMillis()
-        if (ahora < bloqueoLoginHasta) {
-            val faltan = (bloqueoLoginHasta - ahora) / 1000 + 1
-            mensajeLogin = "Demasiados intentos. Espere $faltan s"
+        val nombre = usuario.trim()
+        val encontrado = baseDatos.buscarUsuario(nombre)
+        if (encontrado == null) {
+            loginUsuarioDesconocido(nombre)
             return false
         }
 
-        val encontrado = baseDatos.buscarUsuario(usuario.trim())
-        val correcto = encontrado != null && contrasena.isNotEmpty() &&
+        val correcta = !encontrado.bloqueado && contrasena.isNotEmpty() &&
                 Seguridad.verificarContrasena(contrasena, encontrado)
+        val resultado = ReglasCuenta.evaluarLogin(encontrado.bloqueado, correcta, encontrado.intentosFallidos)
 
-        if (correcto) {
-            intentosLogin = 0
-            mensajeLogin = ""
-            usuarioActual = encontrado
-            return true
-        }
-
-        // No se dice si fallo el usuario o la contrasena (no dar pistas)
-        intentosLogin++
-        if (intentosLogin >= 3) {
-            intentosLogin = 0
-            bloqueoLoginHasta = ahora + 30_000
-            mensajeLogin = "3 intentos fallidos: login bloqueado por 30 s"
-        } else {
-            mensajeLogin = "Usuario o contraseña incorrectos (intento $intentosLogin de 3)"
+        when (resultado) {
+            ResultadoLogin.OK -> {
+                baseDatos.reiniciarIntentos(nombre)
+                mensajeLogin = ""
+                usuarioActual = baseDatos.buscarUsuario(nombre)
+                // Admin que venia de la EVA3 (BD version 1): todavia no tiene codigo
+                if (encontrado.esAdmin && encontrado.hashRecuperacion == null) {
+                    nuevoCodigoRecuperacion(nombre)
+                }
+                return true
+            }
+            ResultadoLogin.INCORRECTO -> {
+                val intentos = baseDatos.sumarIntentoFallido(nombre)
+                mensajeLogin = ReglasCuenta.mensajeLogin(resultado, intentos)
+            }
+            ResultadoLogin.RECIEN_BLOQUEADA -> {
+                baseDatos.sumarIntentoFallido(nombre)
+                baseDatos.bloquearUsuario(nombre)
+                mensajeLogin = ReglasCuenta.mensajeLogin(resultado, ReglasCuenta.MAX_INTENTOS)
+            }
+            ResultadoLogin.YA_BLOQUEADA -> mensajeLogin = ReglasCuenta.mensajeLogin(resultado, 0)
         }
         return false
+    }
+
+    // Mismos mensajes que con un usuario real (no se dice si el usuario existe)
+    private fun loginUsuarioDesconocido(nombre: String) {
+        val previos = intentosDesconocidos[nombre] ?: 0
+        val resultado = ReglasCuenta.evaluarLogin(previos >= ReglasCuenta.MAX_INTENTOS, false, previos)
+        if (resultado != ResultadoLogin.YA_BLOQUEADA) intentosDesconocidos[nombre] = previos + 1
+        mensajeLogin = ReglasCuenta.mensajeLogin(resultado, previos + 1)
+    }
+
+    // Genera un codigo nuevo, guarda SOLO su hash y lo deja listo para mostrar una vez
+    private fun nuevoCodigoRecuperacion(nombre: String) {
+        val codigo = ReglasCuenta.generarCodigo()
+        val sal = Seguridad.generarSal()
+        baseDatos.guardarCodigoRecuperacion(nombre, Seguridad.calcularHash(codigo, sal), sal)
+        codigoParaMostrar = ReglasCuenta.formatearCodigo(codigo)
+    }
+
+    fun codigoVisto() {
+        codigoParaMostrar = null
+    }
+
+    // "¿Olvidó su contraseña?" (solo administradores, que son los que tienen
+    // codigo). Si el codigo es correcto: nueva contrasena, cuenta desbloqueada
+    // y codigo NUEVO (el usado ya no sirve). Un codigo malo suma intentos.
+    // Devuelve null si salio bien, o el mensaje de error.
+    fun recuperarContrasena(usuario: String, codigo: String, nueva: String, repetir: String): String? {
+        val errorContrasena = ReglasCuenta.validarContrasena(nueva, repetir)
+        if (errorContrasena != null) return errorContrasena
+
+        val nombre = usuario.trim()
+        val encontrado = baseDatos.buscarUsuario(nombre)
+        val hashCodigo = encontrado?.hashRecuperacion
+        val salCodigo = encontrado?.salRecuperacion
+        val correcto = hashCodigo != null && salCodigo != null &&
+                Seguridad.verificarHash(ReglasCuenta.normalizarCodigo(codigo), hashCodigo, salCodigo)
+        if (!correcto) {
+            if (encontrado != null) {
+                val intentos = baseDatos.sumarIntentoFallido(nombre)
+                if (intentos >= ReglasCuenta.MAX_INTENTOS) baseDatos.bloquearUsuario(nombre)
+            }
+            return "Usuario o código de recuperación incorrectos"
+        }
+
+        val sal = Seguridad.generarSal()
+        baseDatos.cambiarContrasena(nombre, Seguridad.calcularHash(nueva, sal), sal)
+        nuevoCodigoRecuperacion(nombre)
+        mensajeLogin = "Contraseña cambiada. Ya puede iniciar sesión"
+        return null
+    }
+
+    // ---------------- Gestion de cuentas (solo ADMIN, en Ajustes) ----------------
+
+    fun desbloquearUsuario(nombre: String): String? {
+        if (usuarioActual?.esAdmin != true) return "Solo un administrador puede desbloquear cuentas"
+        return if (baseDatos.desbloquearUsuario(nombre)) null else "No se encontró el usuario"
+    }
+
+    // Nueva contrasena con hash y sal nuevos; tambien desbloquea la cuenta
+    fun restablecerContrasena(nombre: String, nueva: String, repetir: String): String? {
+        if (usuarioActual?.esAdmin != true) return "Solo un administrador puede restablecer contraseñas"
+        val error = ReglasCuenta.validarContrasena(nueva, repetir)
+        if (error != null) return error
+        val sal = Seguridad.generarSal()
+        return if (baseDatos.cambiarContrasena(nombre, Seguridad.calcularHash(nueva, sal), sal)) null
+        else "No se encontró el usuario"
     }
 
     // Crea un usuario. El primero del telefono es ADMIN (y configura la clave
@@ -155,8 +238,8 @@ class PeajeViewModel(application: Application) : AndroidViewModel(application) {
         if (nombre.length < 3 || nombre.length > 20 || !nombre.all { it.isLetterOrDigit() }) {
             return "El usuario debe tener de 3 a 20 letras o números"
         }
-        if (contrasena.length < 6) return "La contraseña debe tener al menos 6 caracteres"
-        if (contrasena != repetir) return "Las contraseñas no coinciden"
+        val errorContrasena = ReglasCuenta.validarContrasena(contrasena, repetir)
+        if (errorContrasena != null) return errorContrasena
         if (esPrimero) {
             val error = validarClavePeaje(clavePeaje)
             if (error != null) return error
@@ -167,7 +250,10 @@ class PeajeViewModel(application: Application) : AndroidViewModel(application) {
         val rol = if (esPrimero) BaseDatos.ROL_ADMIN else BaseDatos.ROL_PORTERO
         if (!baseDatos.crearUsuario(nombre, hash, sal, rol)) return "Ese usuario ya existe"
 
-        if (esPrimero) Seguridad.guardarClavePeaje(contexto, clavePeaje)
+        if (esPrimero) {
+            Seguridad.guardarClavePeaje(contexto, clavePeaje)
+            nuevoCodigoRecuperacion(nombre)       // EVA4: se muestra una sola vez
+        }
         hayUsuarios = true
         return null
     }
