@@ -150,7 +150,7 @@ fun PantallaConexion(
                 else -> {
                     TituloSeccion("Dispositivos emparejados")
                     Text(
-                        "Toque el módulo del peaje (normalmente \"HC-05\"). Si no aparece, emparéjelo primero en los ajustes de Bluetooth del teléfono (PIN 1234).",
+                        "Toque el módulo del peaje (normalmente \"HC-05\"). Si no aparece, emparéjelo primero en los ajustes de Bluetooth del teléfono con el PIN configurado en el módulo.",
                         style = MaterialTheme.typography.bodySmall
                     )
                     Separacion()
